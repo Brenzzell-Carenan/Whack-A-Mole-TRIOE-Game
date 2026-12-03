@@ -178,4 +178,4 @@ Pull requests are welcome for:
 
 ---
 
-*Created by YOUR_NAME.*
+*Created by Brenzzell*
