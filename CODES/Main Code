@@ -1,0 +1,1592 @@
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_GC9A01A.h>
+#include <Preferences.h>
+#include "ArcadeClassic9pt7b.h"
+#include "ArcadeClassic14pt7b.h"
+#include <math.h>
+
+
+#define TFT_SCLK 4
+#define TFT_MOSI 5
+#define TFT_DC   6
+#define TFT_CS   1
+#define TFT_RST  2
+
+#define NUM_HOLES 6
+
+const int buttonPins[NUM_HOLES] = {42, 41, 40, 7, 8, 9};
+const char *buttonShort[NUM_HOLES] = {"BUTTON 1", "BUTTON 2", "BUTTON 3", "BUTTON 4", "BUTTON 5", "BUTTON 6"};
+
+Adafruit_GC9A01A tft(TFT_CS, TFT_DC, TFT_RST);
+
+#define RGB565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
+
+const uint16_t COL_DIRT        = RGB565(112, 74, 36);
+const uint16_t COL_DIRT_DARK   = RGB565(86, 54, 26);
+const uint16_t COL_DIRT_LIGHT  = RGB565(140, 98, 52);
+const uint16_t COL_GRASS       = RGB565(56, 168, 52);
+const uint16_t COL_GRASS_ALT   = RGB565(46, 148, 46);
+const uint16_t COL_GRASS_DARK  = RGB565(30, 112, 36);
+const uint16_t COL_GRASS_LIGHT = RGB565(120, 210, 76);
+const uint16_t COL_HOLE        = RGB565(18, 9, 4);
+const uint16_t COL_HOLE_RIM    = RGB565(70, 42, 18);
+const uint16_t COL_RING_LIGHT  = RGB565(120, 80, 36);
+const uint16_t COL_RING        = RGB565(70, 42, 18);
+const uint16_t COL_PANEL       = RGB565(26, 16, 8);
+const uint16_t COL_PEBBLE      = RGB565(150, 142, 130);
+const uint16_t COL_PEBBLE_LT   = RGB565(190, 182, 170);
+const uint16_t COL_STAR        = RGB565(255, 230, 60);
+const uint16_t COL_FLASH_OK    = RGB565(60, 230, 70);
+const uint16_t COL_FLASH_BAD   = RGB565(240, 50, 40);
+
+const uint16_t COL_PINK        = RGB565(255, 90, 170);
+const uint16_t COL_HEART       = RGB565(235, 40, 60);
+const uint16_t COL_HEART_DIM   = RGB565(64, 48, 48);
+const uint16_t COL_GOLD_TXT    = RGB565(255, 210, 60);
+const uint16_t COL_SILVER_TXT  = RGB565(215, 215, 225);
+const uint16_t COL_BRONZE_TXT  = RGB565(215, 130, 60);
+const uint16_t COL_ROW_HILITE  = RGB565(80, 56, 12);
+
+const uint16_t COL_FUR         = RGB565(128, 84, 54);
+const uint16_t COL_FUR_DARK    = RGB565(88, 56, 34);
+const uint16_t COL_FUR_LIGHT   = RGB565(168, 120, 82);
+const uint16_t COL_SNOUT       = RGB565(214, 176, 146);
+const uint16_t COL_NOSE        = RGB565(236, 112, 136);
+const uint16_t COL_CLAW        = RGB565(240, 222, 190);
+const uint16_t COL_SPRITE_KEY  = 0xF81F;
+
+struct HolePos {
+  int x, y;
+};
+
+struct Ctx {
+  Adafruit_GFX *g;
+  int ox, oy;
+  int vw, vh;
+};
+
+enum MoleAction { M_WAIT, M_RISE, M_UP, M_SINK, M_WALK };
+enum MolePhase  { MP_NONE, MP_RISING, MP_UP, MP_SINKING, MP_HIT };
+
+struct MoleStage {
+  int x, y, w, h;
+  const HolePos *holes;
+  int holeCount;
+  GFXcanvas16 *canvas;
+  MoleAction state;
+  int hole, target;
+  bool mustSink;
+  unsigned long stateStart, stateDur;
+};
+
+int lastButtonStates[NUM_HOLES] = {HIGH, HIGH, HIGH, HIGH, HIGH, HIGH};
+int buttonStates[NUM_HOLES]     = {HIGH, HIGH, HIGH, HIGH, HIGH, HIGH};
+unsigned long lastDebounceTimes[NUM_HOLES] = {0, 0, 0, 0, 0, 0};
+unsigned long debounceDelay = 30;
+
+enum GameState { START_SCREEN, MODE_SELECT, DIFFICULTY_SELECT, BUTTON_CHECK, PLAYING, GAME_OVER, SCOREBOARD };
+GameState currentState = START_SCREEN;
+
+int score = 0;
+int currentMoleHole = -1;
+int checkStep = 0;
+unsigned long moleSpawnTime = 0;
+unsigned long gameStartTime = 0;
+unsigned long gameDuration = 30000;
+unsigned long timePenalty = 0;
+unsigned long nextSpawnDelay = 0;
+unsigned long gameOverTime = 0;
+
+
+bool endlessMode = false;
+#define START_LIVES 3
+int lives = START_LIVES;
+int shownLives = -1;
+bool endlessDying = false;
+unsigned long dyingStart = 0;
+int goPromptBaseline = 168;
+
+#define SB_SIZE 5
+int sbScores[SB_SIZE] = {0, 0, 0, 0, 0};
+int lastRank = -1;
+unsigned long sbShownTime = 0;
+Preferences prefs;
+
+MolePhase molePhase = MP_NONE;
+unsigned long phaseStart = 0;
+unsigned long riseDur = 250;
+unsigned long sinkDur = 180;
+const unsigned long hitDur = 300;
+unsigned long holeFlashUntil[NUM_HOLES] = {0, 0, 0, 0, 0, 0};
+uint16_t holeFlashColor[NUM_HOLES]      = {0, 0, 0, 0, 0, 0};
+bool holeDirty[NUM_HOLES]               = {false, false, false, false, false, false};
+unsigned long lastGameFrame = 0;
+const unsigned long gameFrameInterval = 30;
+int shownScore = -1, shownTimeLeft = -1;
+
+#define TITLE_BOX_X 34
+#define TITLE_BOX_Y 50
+#define TITLE_BOX_W 172
+#define TITLE_BOX_H 48
+GFXcanvas1  *titleSrc   = nullptr;
+GFXcanvas16 *titleFrame = nullptr;
+int titleW = 0, titleH = 0;
+unsigned long lastTitleTime = 0;
+const unsigned long titleFrameInterval = 30;
+const float titlePeriodMs = 3200.0;
+const float titleMinFraction = 0.86;
+
+#define HOLE_RX 20
+#define HOLE_RY 8
+#define OPEN_RX 14
+#define OPEN_RY 5
+
+#define SPR_W 48
+#define SPR_H 44
+#define SPR_CX 24
+#define SPR_CY 17
+
+#define PROMPT_X 20
+#define PROMPT_Y 146
+#define PROMPT_W 200
+#define PROMPT_H 26
+
+#define TOP_X 50
+#define TOP_Y 14
+#define TOP_W 140
+#define TOP_H 36
+#define BOT_X 55
+#define BOT_Y 194
+#define BOT_W 130
+#define BOT_H 42
+
+
+#define GAME_PATCH_W 56
+#define GAME_PATCH_H 48
+
+const HolePos startAllHoles[5] = { {36, 134}, {204, 134}, {70, 200}, {120, 213}, {170, 200} };
+
+const HolePos diffAllHoles[2]  = { {84, 210}, {156, 210} };
+
+const HolePos gameHoles[NUM_HOLES] = {
+  {204, 132},   
+  {150, 176},   
+  {150,  88},   
+  { 36, 132},   
+  { 90, 176},   
+  { 90,  88}    
+};
+
+const HolePos *groundHoles = startAllHoles;
+int groundHoleCount = 5;
+
+MoleStage startStage = { 36, 172, 168, 60, &startAllHoles[2], 3, nullptr, M_WAIT, 0, 0, false, 0, 0 };
+MoleStage diffStage  = { 56, 184, 128, 48, diffAllHoles,      2, nullptr, M_WAIT, 0, 0, false, 0, 0 };
+MoleStage gameStage  = { 0, 0, GAME_PATCH_W, GAME_PATCH_H, gameHoles, NUM_HOLES, nullptr, M_WAIT, 0, 0, false, 0, 0 };
+
+GFXcanvas16 *moleSprite   = nullptr;
+GFXcanvas16 *promptCanvas = nullptr;
+GFXcanvas16 *topCanvas    = nullptr;
+GFXcanvas16 *botCanvas    = nullptr;
+unsigned long lastStageTime = 0;
+const unsigned long stageFrameInterval = 35;
+const float moleWalkSpeed = 38.0;
+
+
+int selectedDifficulty = 0;
+unsigned long moleDuration = 1800;
+unsigned long minSpawnDelay = 500;
+unsigned long maxSpawnDelay = 2000;
+
+
+void showStartScreen();
+void showModeScreen();
+void showDifficultyScreen();
+void showScoreboardScreen();
+void startCheckPhase();
+void showCheckPrompt(bool wrong);
+void spawnCheckMole();
+void startMainGame();
+void spawnNewMole();
+void updateGameHUD(bool force);
+void showGameOverScreen();
+void printArcadeShadowText(String text, int x, int y, uint16_t textColor, uint16_t shadowColor);
+void printCenteredArcadeText(String text, int y, uint16_t textColor, uint16_t shadowColor);
+void printCenteredLargeArcadeText(String text, int y, uint16_t textColor, uint16_t shadowColor);
+void initTitleCanvas();
+void drawAnimatedTitle(unsigned long now);
+void drawGameOverPrompt(bool visible);
+void drawScoreboardPrompt(bool bright);
+void drawDifficultyButton(int index, uint16_t borderColor, uint16_t textColor, uint16_t fillColor);
+void flashDifficultyOption(int index);
+void drawModeButton(int index, uint16_t borderColor, uint16_t textColor, uint16_t fillColor);
+void flashModeOption(int index);
+void applyDifficultyLevel(int level);
+void applyDifficultySettings();
+void pickEndlessTier();
+void drawHeartsStrip();
+void loadScoreboard();
+void saveScoreboard();
+int  insertScore(int s);
+
+void initStageCanvases();
+void drawGround(const Ctx &c);
+void drawRing(const Ctx &c);
+void drawPromptStrip(bool visible);
+void stageReset(MoleStage &s);
+void stageUpdate(MoleStage &s, unsigned long now);
+void stageRender(MoleStage &s, unsigned long now);
+
+bool moleUpdate(unsigned long now, bool useTimeout);
+void flashHole(int i, uint16_t col, unsigned long now);
+void handleGamePress(int p, unsigned long now);
+void handleCheckPress(int p, unsigned long now);
+void renderGameHole(int i, unsigned long now);
+void renderGameFrame(unsigned long now);
+void resetGameAnimState();
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  randomSeed(micros());
+  Serial.println("Starting 3D Low-Poly Whack-a-Mole Game (6 holes)...");
+
+  for (int i = 0; i < NUM_HOLES; i++) {
+    pinMode(buttonPins[i], INPUT_PULLUP);
+  }
+
+  SPI.begin(TFT_SCLK, -1, TFT_MOSI, TFT_CS);
+  tft.begin();
+  tft.setRotation(0);
+
+  loadScoreboard();
+  initTitleCanvas();
+  initStageCanvases();
+  showStartScreen();
+}
+
+void loop() {
+  int pressedButton = -1;
+
+  for (int i = 0; i < NUM_HOLES; i++) {
+    int reading = digitalRead(buttonPins[i]);
+    if (reading != lastButtonStates[i]) {
+      lastDebounceTimes[i] = millis();
+    }
+
+    if ((millis() - lastDebounceTimes[i]) > debounceDelay) {
+      if (reading != buttonStates[i]) {
+        buttonStates[i] = reading;
+        if (buttonStates[i] == LOW) {
+          pressedButton = i;
+        }
+      }
+    }
+    lastButtonStates[i] = reading;
+  }
+
+  switch (currentState) {
+    case START_SCREEN: {
+      unsigned long currentMillis = millis();
+
+
+      if (currentMillis - lastTitleTime >= titleFrameInterval) {
+        lastTitleTime = currentMillis;
+        drawAnimatedTitle(currentMillis);
+      }
+
+      if (currentMillis - lastStageTime >= stageFrameInterval) {
+        lastStageTime = currentMillis;
+        stageUpdate(startStage, currentMillis);
+        stageRender(startStage, currentMillis);
+      }
+
+      static bool blinkState = true;
+      static unsigned long lastBlinkTime = 0;
+
+      if (currentMillis - lastBlinkTime > 400) {
+        lastBlinkTime = currentMillis;
+        blinkState = !blinkState;
+        drawPromptStrip(blinkState);
+      }
+
+      if (pressedButton != -1) {
+        showModeScreen();
+      }
+      break;
+    }
+
+    case MODE_SELECT: {
+      unsigned long currentMillis = millis();
+
+      if (currentMillis - lastStageTime >= stageFrameInterval) {
+        lastStageTime = currentMillis;
+        stageUpdate(diffStage, currentMillis);
+        stageRender(diffStage, currentMillis);
+      }
+
+      if (pressedButton == 0) {
+
+        endlessMode = false;
+        flashModeOption(0);
+        showDifficultyScreen();
+      } else if (pressedButton == 1) {
+
+        endlessMode = true;
+        flashModeOption(1);
+        applyDifficultyLevel(0);
+        startCheckPhase();
+      }
+      break;
+    }
+
+    case DIFFICULTY_SELECT: {
+      unsigned long currentMillis = millis();
+
+      if (currentMillis - lastStageTime >= stageFrameInterval) {
+        lastStageTime = currentMillis;
+        stageUpdate(diffStage, currentMillis);
+        stageRender(diffStage, currentMillis);
+      }
+
+      
+      if (pressedButton >= 0 && pressedButton < 4) {
+        flashDifficultyOption(pressedButton);
+        selectedDifficulty = pressedButton;
+        applyDifficultySettings();
+        startCheckPhase();
+      }
+      break;
+    }
+
+    case BUTTON_CHECK: {
+      unsigned long now = millis();
+
+      if (moleUpdate(now, false)) {
+        checkStep++;
+        if (checkStep < NUM_HOLES) {
+          spawnCheckMole();
+          showCheckPrompt(false);
+        } else {
+          startMainGame();
+          break;
+        }
+      }
+
+      if (pressedButton != -1) {
+        handleCheckPress(pressedButton, now);
+      }
+
+      renderGameFrame(now);
+      break;
+    }
+
+    case PLAYING: {
+      unsigned long now = millis();
+
+      if (endlessMode) {
+
+        if (endlessDying) {
+          moleUpdate(now, true);
+          renderGameFrame(now);
+          updateGameHUD(false);
+          if (now - dyingStart >= 500) {
+            currentState = GAME_OVER;
+            showGameOverScreen();
+          }
+          break;
+        }
+      } else if ((now - gameStartTime + timePenalty) >= gameDuration) {
+        currentState = GAME_OVER;
+        showGameOverScreen();
+        break;
+      }
+
+      if (moleUpdate(now, true)) {
+        if (endlessMode) pickEndlessTier();
+        moleSpawnTime = now;
+        nextSpawnDelay = random(minSpawnDelay, maxSpawnDelay);
+      }
+
+      if (molePhase == MP_NONE && (now - moleSpawnTime) >= nextSpawnDelay) {
+        spawnNewMole();
+      }
+
+      if (pressedButton != -1) {
+        handleGamePress(pressedButton, now);
+      }
+
+      renderGameFrame(now);
+      updateGameHUD(false);
+      break;
+    }
+
+    case GAME_OVER: {
+      unsigned long now = millis();
+      static unsigned long lastGameOverPulse = 0;
+      static bool gameOverPromptVisible = true;
+
+      if (now - lastGameOverPulse >= 400) {
+        lastGameOverPulse = now;
+        gameOverPromptVisible = !gameOverPromptVisible;
+        drawGameOverPrompt(gameOverPromptVisible);
+      }
+
+      if (pressedButton != -1 && (now - gameOverTime) > 800) {
+        if (endlessMode) {
+          showScoreboardScreen();
+        } else {
+          showStartScreen();
+        }
+      }
+      break;
+    }
+
+    case SCOREBOARD: {
+      unsigned long now = millis();
+      static unsigned long lastSbPulse = 0;
+      static bool sbPromptBright = true;
+
+      if (now - lastSbPulse >= 400) {
+        lastSbPulse = now;
+        sbPromptBright = !sbPromptBright;
+        drawScoreboardPrompt(sbPromptBright);
+      }
+
+      if (pressedButton != -1 && (now - sbShownTime) > 500) {
+        showStartScreen();
+      }
+      break;
+    }
+  }
+}
+
+void cRect(const Ctx &c, int x, int y, int w, int h, uint16_t col) {
+  int x0 = max(x, c.ox), y0 = max(y, c.oy);
+  int x1 = min(x + w, c.ox + c.vw), y1 = min(y + h, c.oy + c.vh);
+  if (x1 <= x0 || y1 <= y0) return;
+  c.g->fillRect(x0 - c.ox, y0 - c.oy, x1 - x0, y1 - y0, col);
+}
+
+void cHLine(const Ctx &c, int x, int y, int w, uint16_t col) {
+  if (y < c.oy || y >= c.oy + c.vh) return;
+  int x0 = max(x, c.ox), x1 = min(x + w, c.ox + c.vw);
+  if (x1 <= x0) return;
+  c.g->drawFastHLine(x0 - c.ox, y - c.oy, x1 - x0, col);
+}
+
+void cLine(const Ctx &c, int x0, int y0, int x1, int y1, uint16_t col) {
+  int minx = min(x0, x1), maxx = max(x0, x1);
+  int miny = min(y0, y1), maxy = max(y0, y1);
+  if (maxx < c.ox || minx >= c.ox + c.vw || maxy < c.oy || miny >= c.oy + c.vh) return;
+  c.g->drawLine(x0 - c.ox, y0 - c.oy, x1 - c.ox, y1 - c.oy, col);
+}
+
+void cTri(const Ctx &c, int x0, int y0, int x1, int y1, int x2, int y2, uint16_t col) {
+  int minx = min(x0, min(x1, x2)), maxx = max(x0, max(x1, x2));
+  int miny = min(y0, min(y1, y2)), maxy = max(y0, max(y1, y2));
+  if (maxx < c.ox || minx >= c.ox + c.vw || maxy < c.oy || miny >= c.oy + c.vh) return;
+  c.g->fillTriangle(x0 - c.ox, y0 - c.oy, x1 - c.ox, y1 - c.oy, x2 - c.ox, y2 - c.oy, col);
+}
+
+void cDisc(const Ctx &c, int cx, int cy, int r, uint16_t col) {
+  if (cx + r < c.ox || cx - r >= c.ox + c.vw || cy + r < c.oy || cy - r >= c.oy + c.vh) return;
+  c.g->fillCircle(cx - c.ox, cy - c.oy, r, col);
+}
+
+void cEllipse(const Ctx &c, int cx, int cy, int rx, int ry, uint16_t col) {
+  if (cx + rx < c.ox || cx - rx >= c.ox + c.vw || cy + ry < c.oy || cy - ry >= c.oy + c.vh) return;
+  for (int dy = -ry; dy <= ry; dy++) {
+    float f = 1.0f - (float)(dy * dy) / (float)(ry * ry);
+    int half = (int)(rx * sqrtf(f) + 0.5f);
+    cHLine(c, cx - half, cy + dy, 2 * half + 1, col);
+  }
+}
+
+uint32_t hash32(uint32_t n) {
+  n ^= n >> 16; n *= 0x7feb352dU;
+  n ^= n >> 15; n *= 0x846ca68bU;
+  n ^= n >> 16;
+  return n;
+}
+
+float smooth01(float t) {
+  if (t < 0.0f) t = 0.0f;
+  if (t > 1.0f) t = 1.0f;
+  return t * t * (3.0f - 2.0f * t);
+}
+
+float easeOutBack(float t) {
+  if (t < 0.0f) t = 0.0f;
+  if (t > 1.0f) t = 1.0f;
+  const float c1 = 1.70158f, c3 = c1 + 1.0f;
+  float u = t - 1.0f;
+  return 1.0f + c3 * u * u * u + c1 * u * u;
+}
+
+bool nearAnyHole(int x, int y) {
+  for (int i = 0; i < groundHoleCount; i++) {
+    if (abs(x - groundHoles[i].x) < 30 && y > groundHoles[i].y - 16 && y < groundHoles[i].y + 18) return true;
+  }
+  return false;
+}
+
+void drawTuft(const Ctx &c, int x, int y) {
+  cLine(c, x, y, x - 5, y - 8, COL_GRASS_DARK);
+  cLine(c, x, y, x - 2, y - 11, COL_GRASS);
+  cLine(c, x + 1, y, x - 1, y - 11, COL_GRASS);
+  cLine(c, x, y, x + 1, y - 9, COL_GRASS_LIGHT);
+  cLine(c, x, y, x + 4, y - 10, COL_GRASS);
+  cLine(c, x, y, x + 6, y - 6, COL_GRASS_DARK);
+}
+
+void drawHole(const Ctx &c, int x, int y) {
+  cEllipse(c, x, y + 4, HOLE_RX + 3, HOLE_RY + 2, COL_DIRT_DARK);
+  cEllipse(c, x, y + 1, HOLE_RX, HOLE_RY, COL_DIRT_LIGHT);
+  cEllipse(c, x, y, OPEN_RX + 2, OPEN_RY + 2, COL_HOLE_RIM);
+  cEllipse(c, x, y, OPEN_RX, OPEN_RY, COL_HOLE);
+
+  cLine(c, x - HOLE_RX + 3, y + 2, x - HOLE_RX + 1, y - 4, COL_GRASS);
+  cLine(c, x - HOLE_RX + 4, y + 2, x - HOLE_RX + 5, y - 3, COL_GRASS_DARK);
+  cLine(c, x + HOLE_RX - 4, y + 3, x + HOLE_RX - 2, y - 3, COL_GRASS);
+  cLine(c, x + HOLE_RX - 5, y + 3, x + HOLE_RX - 6, y - 2, COL_GRASS_DARK);
+}
+
+void drawRing(const Ctx &c) {
+  int fx = max(abs(c.ox - 120), abs(c.ox + c.vw - 1 - 120));
+  int fy = max(abs(c.oy - 120), abs(c.oy + c.vh - 1 - 120));
+  if (fx * fx + fy * fy < 113 * 113) return;
+  const uint16_t ringCols[6] = { COL_RING_LIGHT, COL_RING_LIGHT, COL_RING, COL_RING, COL_PANEL, COL_PANEL };
+  for (int i = 0; i < 6; i++) {
+    c.g->drawCircle(120 - c.ox, 120 - c.oy, 114 + i, ringCols[i]);
+  }
+}
+
+void drawGround(const Ctx &c) {
+
+  cRect(c, 0, 0, 240, 240, COL_DIRT);
+
+  for (int x = 0, k = 0; x < 240; x += 16, k++) {
+    cRect(c, x, 0, 16, 38, (k & 1) ? COL_GRASS_ALT : COL_GRASS);
+  }
+  for (int x = 0; x < 240; x += 8) {
+    int tip = 5 + (int)(hash32(x + 500) % 9);
+    uint16_t col = ((x / 16) & 1) ? COL_GRASS_ALT : COL_GRASS;
+    cTri(c, x, 37, x + 8, 37, x + 4, 37 + tip, col);
+  }
+
+  for (int i = 0; i < 90; i++) {
+    uint32_t h = hash32(i * 3 + 11);
+    int x = h % 240;
+    int y = (h >> 8) % 240;
+    if (y < 48) continue;
+    uint16_t col = (h & 0x10000) ? COL_DIRT_DARK : COL_DIRT_LIGHT;
+    cRect(c, x, y, 2 + (int)((h >> 20) & 1), 2, col);
+  }
+
+  for (int i = 0; i < 8; i++) {
+    uint32_t h = hash32(i * 11 + 700);
+    int x = 20 + h % 200;
+    int y = 60 + (h >> 9) % 165;
+    if (nearAnyHole(x, y)) continue;
+    cEllipse(c, x, y + 1, 4, 2, COL_DIRT_DARK);
+    cEllipse(c, x, y, 3, 2, COL_PEBBLE);
+    cRect(c, x - 1, y - 1, 2, 1, COL_PEBBLE_LT);
+  }
+
+  for (int i = 0; i < 28; i++) {
+    uint32_t h = hash32(i * 5 + 101);
+    int x = 14 + h % 212;
+    int y = 56 + (h >> 10) % 170;
+    if (nearAnyHole(x, y)) continue;
+    drawTuft(c, x, y);
+  }
+
+  for (int i = 0; i < groundHoleCount; i++) {
+    drawHole(c, groundHoles[i].x, groundHoles[i].y);
+  }
+
+  drawRing(c);
+}
+
+void drawMoleFrontSprite(int sway, bool dizzy) {
+  Ctx c = { moleSprite, 0, 0, SPR_W, SPR_H };
+  moleSprite->fillScreen(COL_SPRITE_KEY);
+  int lx = SPR_CX + sway, ly = SPR_CY;
+
+  cEllipse(c, lx, ly + 11, 12, 10, COL_FUR_DARK);
+  cDisc(c, lx - 11, ly + 11, 4, COL_FUR_DARK);
+  cDisc(c, lx + 11, ly + 11, 4, COL_FUR_DARK);
+  cDisc(c, lx - 12, ly + 14, 3, COL_CLAW);
+  cDisc(c, lx + 12, ly + 14, 3, COL_CLAW);
+  cDisc(c, lx - 9, ly - 7, 3, COL_FUR_DARK);
+  cDisc(c, lx + 9, ly - 7, 3, COL_FUR_DARK);
+  cDisc(c, lx, ly, 11, COL_FUR);
+  cDisc(c, lx - 4, ly - 5, 3, COL_FUR_LIGHT);
+  cDisc(c, lx, ly + 4, 6, COL_SNOUT);
+  cDisc(c, lx, ly + 2, 2, COL_NOSE);
+
+  if (dizzy) {
+
+    cLine(c, lx - 6, ly - 4, lx - 2, ly, GC9A01A_BLACK);
+    cLine(c, lx - 6, ly, lx - 2, ly - 4, GC9A01A_BLACK);
+    cLine(c, lx + 2, ly - 4, lx + 6, ly, GC9A01A_BLACK);
+    cLine(c, lx + 2, ly, lx + 6, ly - 4, GC9A01A_BLACK);
+  } else {
+    cDisc(c, lx - 4, ly - 2, 2, GC9A01A_BLACK);
+    cDisc(c, lx + 4, ly - 2, 2, GC9A01A_BLACK);
+    cRect(c, lx - 5, ly - 3, 1, 1, GC9A01A_WHITE);
+    cRect(c, lx + 3, ly - 3, 1, 1, GC9A01A_WHITE);
+    cLine(c, lx - 7, ly - 6, lx - 3, ly - 4, GC9A01A_BLACK);
+    cLine(c, lx + 7, ly - 6, lx + 3, ly - 4, GC9A01A_BLACK);
+  }
+}
+
+void drawMoleSideSprite(int dir, int step) {
+  Ctx c = { moleSprite, 0, 0, SPR_W, SPR_H };
+  moleSprite->fillScreen(COL_SPRITE_KEY);
+  int lx = SPR_CX, ly = SPR_CY;
+  int sw = step ? 3 : -3;
+
+
+  cLine(c, lx - dir * 14, ly + 8, lx - dir * 20, ly + 3, COL_FUR_DARK);
+  cLine(c, lx - dir * 14, ly + 9, lx - dir * 20, ly + 4, COL_FUR_DARK);
+
+  cDisc(c, lx - dir * 7 + dir * sw, ly + 16, 3, COL_CLAW);
+
+  cEllipse(c, lx - dir * 3, ly + 8, 13, 9, COL_FUR_DARK);
+
+  cDisc(c, lx + dir * 5 - dir * sw, ly + 16, 3, COL_CLAW);
+
+  cDisc(c, lx + dir * 4, ly - 1, 3, COL_FUR_DARK);
+  cDisc(c, lx + dir * 8, ly + 5, 9, COL_FUR);
+  cDisc(c, lx + dir * 6, ly + 1, 3, COL_FUR_LIGHT);
+
+  cDisc(c, lx + dir * 16, ly + 8, 4, COL_SNOUT);
+  cDisc(c, lx + dir * 19, ly + 7, 2, COL_NOSE);
+
+  cDisc(c, lx + dir * 11, ly + 3, 2, GC9A01A_BLACK);
+  cRect(c, lx + dir * 11 - 1, ly + 2, 1, 1, GC9A01A_WHITE);
+}
+
+void compositeSprite(MoleStage &s, int mx, int my, const HolePos *clipHole) {
+  uint16_t *sb = moleSprite->getBuffer();
+  uint16_t *db = s.canvas->getBuffer();
+  int x0 = mx - SPR_CX, y0 = my - SPR_CY;
+
+  for (int j = 0; j < SPR_H; j++) {
+    int gy = y0 + j;
+    int ly = gy - s.y;
+    if (ly < 0 || ly >= s.h) continue;
+    for (int i = 0; i < SPR_W; i++) {
+      uint16_t p = sb[j * SPR_W + i];
+      if (p == COL_SPRITE_KEY) continue;
+      int gx = x0 + i;
+      int lx = gx - s.x;
+      if (lx < 0 || lx >= s.w) continue;
+      if (clipHole) {
+        int dx = gx - clipHole->x;
+        int lim = clipHole->y;
+        if (abs(dx) < OPEN_RX) {
+          lim += (int)(OPEN_RY * sqrtf(1.0f - (float)(dx * dx) / (float)(OPEN_RX * OPEN_RX)));
+        }
+        if (gy >= lim) continue;
+      }
+      db[ly * s.w + lx] = p;
+    }
+  }
+}
+
+void drawStageMole(MoleStage &s, const HolePos &hp, float r, int sway, bool dizzy) {
+  if (r <= 0.02f) return;
+  int cy = hp.y + 18 - (int)(30.0f * r);
+  drawMoleFrontSprite(sway, dizzy);
+  compositeSprite(s, hp.x, cy, &hp);
+}
+
+void initStageCanvases() {
+  moleSprite        = new GFXcanvas16(SPR_W, SPR_H);
+  startStage.canvas = new GFXcanvas16(startStage.w, startStage.h);
+  diffStage.canvas  = new GFXcanvas16(diffStage.w, diffStage.h);
+  gameStage.canvas  = new GFXcanvas16(GAME_PATCH_W, GAME_PATCH_H);
+  promptCanvas      = new GFXcanvas16(PROMPT_W, PROMPT_H);
+  topCanvas         = new GFXcanvas16(TOP_W, TOP_H);
+  botCanvas         = new GFXcanvas16(BOT_W, BOT_H);
+  if (!moleSprite || !startStage.canvas || !diffStage.canvas || !gameStage.canvas ||
+      !promptCanvas || !topCanvas || !botCanvas) {
+    Serial.println("Stage canvas allocation failed");
+  }
+}
+
+void stageReset(MoleStage &s) {
+  s.state = M_WAIT;
+  s.stateStart = millis();
+  s.stateDur = 400 + random(0, 600);
+  s.hole = random(0, s.holeCount);
+  s.target = s.hole;
+  s.mustSink = false;
+}
+
+void stageUpdate(MoleStage &s, unsigned long now) {
+  unsigned long el = now - s.stateStart;
+
+  switch (s.state) {
+    case M_WAIT:
+      if (el >= s.stateDur) {
+        s.state = M_RISE; s.stateStart = now; s.stateDur = 450;
+      }
+      break;
+
+    case M_RISE:
+      if (el >= s.stateDur) {
+        s.state = M_UP; s.stateStart = now; s.stateDur = 700 + random(0, 700);
+      }
+      break;
+
+    case M_UP:
+      if (el >= s.stateDur) {
+        if (!s.mustSink && s.holeCount > 1 && random(0, 100) < 55) {
+
+          int t;
+          do { t = random(0, s.holeCount); } while (t == s.hole);
+          s.target = t;
+          float dist = fabsf((float)(s.holes[t].x - s.holes[s.hole].x));
+          s.state = M_WALK;
+          s.stateStart = now;
+          s.stateDur = (unsigned long)(dist * 1000.0f / moleWalkSpeed) + 1;
+        } else {
+          s.state = M_SINK; s.stateStart = now; s.stateDur = 420;
+        }
+      }
+      break;
+
+    case M_WALK:
+      if (el >= s.stateDur) {
+        s.hole = s.target;
+        s.mustSink = true;
+        s.state = M_UP; s.stateStart = now; s.stateDur = 450;
+      }
+      break;
+
+    case M_SINK:
+      if (el >= s.stateDur) {
+        s.state = M_WAIT;
+        s.stateStart = now;
+        s.stateDur = 500 + random(0, 1200);
+        s.hole = random(0, s.holeCount);
+        s.mustSink = false;
+      }
+      break;
+  }
+}
+
+void stageRender(MoleStage &s, unsigned long now) {
+  if (!s.canvas || !moleSprite) return;
+
+  Ctx c = { s.canvas, s.x, s.y, s.w, s.h };
+  drawGround(c);
+
+  float t = (s.stateDur > 0) ? (float)(now - s.stateStart) / (float)s.stateDur : 1.0f;
+  if (t > 1.0f) t = 1.0f;
+  if (t < 0.0f) t = 0.0f;
+
+  const HolePos &hp = s.holes[s.hole];
+
+  switch (s.state) {
+    case M_RISE:
+      drawStageMole(s, hp, smooth01(t), 0, false);
+      break;
+
+    case M_UP:
+      drawStageMole(s, hp, 1.0f, (int)((now / 200) % 2), false);
+      break;
+
+    case M_SINK:
+      drawStageMole(s, hp, 1.0f - smooth01(t), 0, false);
+      break;
+
+    case M_WALK: {
+      const HolePos &to = s.holes[s.target];
+      int mx   = hp.x + (int)((to.x - hp.x) * t);
+      int base = hp.y + (int)((to.y - hp.y) * t);
+      int dir  = (to.x >= hp.x) ? 1 : -1;
+      int step = (int)((now / 140) % 2);
+      int bob  = (int)(fabsf(sinf(now * 0.02f)) * 2.0f);
+      cEllipse(c, mx, base + 8, 13, 3, COL_DIRT_DARK);
+      drawMoleSideSprite(dir, step);
+      compositeSprite(s, mx, base - 12 - bob, nullptr);
+      break;
+    }
+
+    default:
+      break;
+  }
+
+  tft.drawRGBBitmap(s.x, s.y, s.canvas->getBuffer(), s.w, s.h);
+}
+
+int centeredTextX(const GFXfont *font, const String &text) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.setFont(font);
+  tft.getTextBounds(text, 0, 0, &x1, &y1, &w, &h);
+  return (240 - (int)w) / 2 - x1;
+}
+
+
+void drawOutlinedText(Adafruit_GFX &g, const GFXfont *font, const String &text, int x, int y,
+                      uint16_t col, uint16_t outline) {
+  g.setFont(font);
+  g.setTextSize(1);
+  g.setTextColor(outline);
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      if (dx == 0 && dy == 0) continue;
+      g.setCursor(x + dx, y + dy);
+      g.print(text);
+    }
+  }
+  g.setTextColor(col);
+  g.setCursor(x, y);
+  g.print(text);
+}
+
+void drawPromptStrip(bool visible) {
+  if (!promptCanvas) return;
+  Ctx c = { promptCanvas, PROMPT_X, PROMPT_Y, PROMPT_W, PROMPT_H };
+  drawGround(c);
+  if (visible) {
+    const char *label = "PRESS  ANY  BUTTON";
+    int x = centeredTextX(&ARCADECLASSIC9pt7b, label);
+    drawOutlinedText(*promptCanvas, &ARCADECLASSIC9pt7b, label, x - PROMPT_X, 162 - PROMPT_Y,
+                     GC9A01A_GREEN, GC9A01A_BLACK);
+  }
+  tft.drawRGBBitmap(PROMPT_X, PROMPT_Y, promptCanvas->getBuffer(), PROMPT_W, PROMPT_H);
+}
+
+
+void stripBegin(GFXcanvas16 *cv, int x, int y) {
+  Ctx c = { cv, x, y, cv->width(), cv->height() };
+  drawGround(c);
+}
+
+void stripText(GFXcanvas16 *cv, int x, int y, const String &text, int baseline, uint16_t col) {
+  int tx = centeredTextX(&ARCADECLASSIC9pt7b, text);
+  drawOutlinedText(*cv, &ARCADECLASSIC9pt7b, text, tx - x, baseline - y, col, GC9A01A_BLACK);
+}
+
+void stripEnd(GFXcanvas16 *cv, int x, int y) {
+  tft.drawRGBBitmap(x, y, cv->getBuffer(), cv->width(), cv->height());
+}
+
+void drawTopText(const String &text, int baseline, uint16_t col) {
+  if (!topCanvas) return;
+  stripBegin(topCanvas, TOP_X, TOP_Y);
+  stripText(topCanvas, TOP_X, TOP_Y, text, baseline, col);
+  stripEnd(topCanvas, TOP_X, TOP_Y);
+}
+
+void drawBottomText(const String &line1, int base1, uint16_t col1,
+                    const String &line2, int base2, uint16_t col2) {
+  if (!botCanvas) return;
+  stripBegin(botCanvas, BOT_X, BOT_Y);
+  stripText(botCanvas, BOT_X, BOT_Y, line1, base1, col1);
+  if (line2.length() > 0) stripText(botCanvas, BOT_X, BOT_Y, line2, base2, col2);
+  stripEnd(botCanvas, BOT_X, BOT_Y);
+}
+
+void printArcadeShadowText(String text, int x, int y, uint16_t textColor, uint16_t shadowColor) {
+  tft.setFont(&ARCADECLASSIC9pt7b);
+  tft.setCursor(x + 1, y + 1);
+  tft.setTextColor(shadowColor);
+  tft.print(text);
+
+  tft.setCursor(x, y);
+  tft.setTextColor(textColor);
+  tft.print(text);
+}
+
+void printCenteredArcadeText(String text, int y, uint16_t textColor, uint16_t shadowColor) {
+  tft.setFont(&ARCADECLASSIC9pt7b);
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.getTextBounds(text, 0, y, &x1, &y1, &w, &h);
+  int x = (240 - w) / 2;
+
+  tft.setCursor(x + 1, y + 1);
+  tft.setTextColor(shadowColor);
+  tft.print(text);
+
+  tft.setCursor(x, y);
+  tft.setTextColor(textColor);
+  tft.print(text);
+}
+
+void printCenteredLargeArcadeText(String text, int y, uint16_t textColor, uint16_t shadowColor) {
+  tft.setFont(&ARCADECLASSIC14pt7b);
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.getTextBounds(text, 0, y, &x1, &y1, &w, &h);
+  int x = (240 - w) / 2;
+
+  tft.setCursor(x + 1, y + 1);
+  tft.setTextColor(shadowColor);
+  tft.print(text);
+
+  tft.setCursor(x, y);
+  tft.setTextColor(textColor);
+  tft.print(text);
+}
+
+void printCenteredFitTitle(const char *text, int y, uint16_t textColor, uint16_t shadowColor, int maxW) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.setFont(&ARCADECLASSIC14pt7b);
+  tft.getTextBounds(text, 0, y, &x1, &y1, &w, &h);
+  if ((int)w <= maxW) {
+    printCenteredLargeArcadeText(text, y, textColor, shadowColor);
+  } else {
+    printCenteredArcadeText(text, y, textColor, shadowColor);
+  }
+}
+
+void initTitleCanvas() {
+  const char* title = "WHACK-A-MOLE";
+  int16_t x1, y1;
+  uint16_t w, h;
+
+  tft.setFont(&ARCADECLASSIC14pt7b);
+  tft.getTextBounds(title, 0, 0, &x1, &y1, &w, &h);
+  titleW = w;
+  titleH = h;
+
+  titleSrc = new GFXcanvas1(titleW, titleH);
+  titleFrame = new GFXcanvas16(TITLE_BOX_W, TITLE_BOX_H);
+  if (!titleSrc || !titleFrame) {
+    Serial.println("Title canvas allocation failed");
+    return;
+  }
+
+  titleSrc->fillScreen(0);
+  titleSrc->setFont(&ARCADECLASSIC14pt7b);
+  titleSrc->setTextColor(1);
+  titleSrc->setCursor(-x1, -y1);
+  titleSrc->print(title);
+}
+
+
+void drawAnimatedTitle(unsigned long now) {
+  if (!titleSrc || !titleFrame || titleW == 0 || titleH == 0) return;
+
+  float maxScale = fminf((TITLE_BOX_W - 8) / (float)titleW, (TITLE_BOX_H - 6) / (float)titleH);
+  float minScale = maxScale * titleMinFraction;
+
+  float phase = 0.5 - 0.5 * cos(2.0 * PI * (float)(now % (unsigned long)titlePeriodMs) / titlePeriodMs);
+  float scale = minScale + (maxScale - minScale) * phase;
+
+  int dw = (int)(titleW * scale);
+  int dh = (int)(titleH * scale);
+  if (dw < 1) dw = 1;
+  if (dh < 1) dh = 1;
+  int ox = (TITLE_BOX_W - dw) / 2;
+  int oy = (TITLE_BOX_H - dh) / 2;
+
+  const uint16_t mainColor = GC9A01A_YELLOW;
+  const uint16_t shadowColor = 0x7800;
+
+  titleFrame->fillScreen(COL_PANEL);
+
+  titleFrame->drawRoundRect(1, 1, TITLE_BOX_W - 2, TITLE_BOX_H - 2, 4, COL_RING_LIGHT);
+  titleFrame->drawRoundRect(3, 3, TITLE_BOX_W - 6, TITLE_BOX_H - 6, 3, COL_RING);
+
+  for (int dy = 0; dy < dh; dy++) {
+    int sy = dy * titleH / dh;
+    for (int dx = 0; dx < dw; dx++) {
+      int sx = dx * titleW / dw;
+      if (titleSrc->getPixel(sx, sy)) {
+        titleFrame->drawPixel(ox + dx, oy + dy, mainColor);
+      } else if (sx > 0 && sy > 0 && titleSrc->getPixel(sx - 1, sy - 1)) {
+        titleFrame->drawPixel(ox + dx, oy + dy, shadowColor);
+      }
+    }
+  }
+
+  tft.drawRGBBitmap(TITLE_BOX_X, TITLE_BOX_Y, titleFrame->getBuffer(), TITLE_BOX_W, TITLE_BOX_H);
+}
+
+void drawModeButton(int index, uint16_t borderColor, uint16_t textColor, uint16_t fillColor) {
+  int yPos[2] = {80, 122};
+  const char *labels[2] = {"1. CLASSIC", "2. ENDLESS"};
+
+  tft.fillRoundRect(35, yPos[index], 170, 30, 7, fillColor);
+  tft.drawRoundRect(35, yPos[index], 170, 30, 7, borderColor);
+  tft.drawRoundRect(36, yPos[index] + 1, 168, 28, 6, borderColor);
+
+  tft.setFont(&ARCADECLASSIC9pt7b);
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.getTextBounds(labels[index], 0, yPos[index] + 20, &x1, &y1, &w, &h);
+  int x = 35 + (170 - w) / 2;
+
+  tft.setCursor(x, yPos[index] + 20);
+  tft.setTextColor(textColor);
+  tft.print(labels[index]);
+}
+
+void flashModeOption(int index) {
+  uint16_t baseColors[2] = {GC9A01A_CYAN, COL_PINK};
+
+  for (int f = 0; f < 2; f++) {
+    drawModeButton(index, GC9A01A_WHITE, GC9A01A_BLACK, baseColors[index]);
+    delay(80);
+    drawModeButton(index, baseColors[index], baseColors[index], GC9A01A_BLACK);
+    delay(80);
+  }
+}
+
+void drawDifficultyButton(int index, uint16_t borderColor, uint16_t textColor, uint16_t fillColor) {
+  int yPos[4] = {72, 100, 128, 156};
+  String labels[4] = {"1. EASY", "2. MODERATE", "3. HARD", "4. EXPERT"};
+
+  tft.fillRoundRect(35, yPos[index], 170, 24, 6, fillColor);
+  tft.drawRoundRect(35, yPos[index], 170, 24, 6, borderColor);
+
+  tft.setFont(&ARCADECLASSIC9pt7b);
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.getTextBounds(labels[index], 0, yPos[index] + 17, &x1, &y1, &w, &h);
+  int x = 35 + (170 - w) / 2;
+
+  tft.setCursor(x, yPos[index] + 17);
+  tft.setTextColor(textColor);
+  tft.print(labels[index]);
+}
+
+void flashDifficultyOption(int index) {
+  uint16_t baseColors[4] = {GC9A01A_GREEN, GC9A01A_YELLOW, 0xFD20, GC9A01A_RED};
+
+  for (int f = 0; f < 2; f++) {
+    drawDifficultyButton(index, GC9A01A_WHITE, GC9A01A_BLACK, baseColors[index]);
+    delay(80);
+    drawDifficultyButton(index, baseColors[index], baseColors[index], GC9A01A_BLACK);
+    delay(80);
+  }
+}
+
+void heartShape(const Ctx &c, int cx, int cy, int grow, uint16_t col) {
+  int r = 5 + grow;
+  cDisc(c, cx - 5, cy - 3, r, col);
+  cDisc(c, cx + 5, cy - 3, r, col);
+  cTri(c, cx - 10 - grow, cy - 1, cx + 10 + grow, cy - 1, cx, cy + 11 + grow * 2, col);
+}
+
+void drawHeart(const Ctx &c, int cx, int cy, bool filled) {
+  heartShape(c, cx, cy, 1, GC9A01A_BLACK);
+  heartShape(c, cx, cy, 0, filled ? COL_HEART : COL_HEART_DIM);
+  if (filled) {
+    cRect(c, cx - 7, cy - 6, 3, 2, GC9A01A_WHITE);
+  }
+}
+
+void drawHeartsStrip() {
+  if (!botCanvas) return;
+  stripBegin(botCanvas, BOT_X, BOT_Y);
+  Ctx c = { botCanvas, BOT_X, BOT_Y, BOT_W, BOT_H };
+  for (int i = 0; i < START_LIVES; i++) {
+    drawHeart(c, 92 + i * 28, 210, i < lives);
+  }
+  stripEnd(botCanvas, BOT_X, BOT_Y);
+}
+
+void loadScoreboard() {
+  prefs.begin("whackmole", false);
+  for (int i = 0; i < SB_SIZE; i++) {
+    char key[4];
+    snprintf(key, sizeof(key), "s%d", i);
+    sbScores[i] = prefs.getInt(key, 0);
+  }
+  prefs.end();
+}
+
+void saveScoreboard() {
+  prefs.begin("whackmole", false);
+  for (int i = 0; i < SB_SIZE; i++) {
+    char key[4];
+    snprintf(key, sizeof(key), "s%d", i);
+    prefs.putInt(key, sbScores[i]);
+  }
+  prefs.end();
+}
+
+int insertScore(int s) {
+  if (s <= 0) return -1;
+
+  int pos = SB_SIZE;
+  for (int i = 0; i < SB_SIZE; i++) {
+    if (s > sbScores[i]) { pos = i; break; }
+  }
+  if (pos >= SB_SIZE) return -1;
+
+  for (int i = SB_SIZE - 1; i > pos; i--) {
+    sbScores[i] = sbScores[i - 1];
+  }
+  sbScores[pos] = s;
+  saveScoreboard();
+  return pos;
+}
+
+void drawScoreboardPrompt(bool bright) {
+  const int base = 192;
+  tft.fillRect(43, base - 15, 154, 19, COL_PANEL);
+  printCenteredArcadeText("PRESS  ANY  BUTTON", base, bright ? GC9A01A_GREEN : COL_GRASS_DARK, GC9A01A_BLACK);
+}
+
+void showScoreboardScreen() {
+  currentState = SCOREBOARD;
+  sbShownTime = millis();
+
+  groundHoles = gameHoles;
+  groundHoleCount = 0;
+  Ctx full = { &tft, 0, 0, 240, 240 };
+  drawGround(full);
+
+  tft.fillRoundRect(36, 44, 168, 156, 10, COL_PANEL);
+  tft.drawRoundRect(36, 44, 168, 156, 10, COL_RING_LIGHT);
+  tft.drawRoundRect(38, 46, 164, 152, 8, COL_RING);
+
+  printCenteredFitTitle("SCOREBOARD", 68, COL_GOLD_TXT, GC9A01A_BLACK, 150);
+
+  const char *rankLabels[SB_SIZE] = {"1ST", "2ND", "3RD", "4TH", "5TH"};
+  const uint16_t rankCols[SB_SIZE] = {COL_GOLD_TXT, COL_SILVER_TXT, COL_BRONZE_TXT, GC9A01A_WHITE, GC9A01A_WHITE};
+
+  for (int i = 0; i < SB_SIZE; i++) {
+    int base = 92 + i * 19;
+
+    if (i == lastRank) {
+      tft.fillRoundRect(54, base - 14, 132, 19, 4, COL_ROW_HILITE);
+      tft.drawRoundRect(54, base - 14, 132, 19, 4, COL_GOLD_TXT);
+    }
+
+    printArcadeShadowText(rankLabels[i], 62, base, rankCols[i], GC9A01A_BLACK);
+
+    String scoreText = (sbScores[i] > 0) ? String(sbScores[i]) : String("---");
+    int16_t x1, y1;
+    uint16_t w, h;
+    tft.setFont(&ARCADECLASSIC9pt7b);
+    tft.getTextBounds(scoreText, 0, base, &x1, &y1, &w, &h);
+    printArcadeShadowText(scoreText, 178 - (int)w, base, rankCols[i], GC9A01A_BLACK);
+  }
+
+  drawScoreboardPrompt(true);
+  drawRing(full);
+}
+
+void resetGameAnimState() {
+  molePhase = MP_NONE;
+  currentMoleHole = -1;
+  for (int i = 0; i < NUM_HOLES; i++) {
+    holeFlashUntil[i] = 0;
+    holeDirty[i] = false;
+  }
+  lastGameFrame = 0;
+}
+
+void flashHole(int i, uint16_t col, unsigned long now) {
+  holeFlashColor[i] = col;
+  holeFlashUntil[i] = now + 220;
+  holeDirty[i] = true;
+}
+
+bool moleUpdate(unsigned long now, bool useTimeout) {
+  bool finished = false;
+
+  if (molePhase == MP_RISING && (now - moleSpawnTime) >= riseDur) {
+    molePhase = MP_UP;
+  }
+
+  if (useTimeout && (molePhase == MP_RISING || molePhase == MP_UP) &&
+      (now - moleSpawnTime) >= moleDuration) {
+    molePhase = MP_SINKING;
+    phaseStart = now;
+  }
+
+  if ((molePhase == MP_SINKING && (now - phaseStart) >= sinkDur) ||
+      (molePhase == MP_HIT && (now - phaseStart) >= hitDur)) {
+    molePhase = MP_NONE;
+    if (currentMoleHole >= 0) holeDirty[currentMoleHole] = true;
+    finished = true;
+  }
+  return finished;
+}
+
+void spawnNewMole() {
+  currentMoleHole = random(0, NUM_HOLES);
+  molePhase = MP_RISING;
+  moleSpawnTime = millis();
+  holeDirty[currentMoleHole] = true;
+}
+
+void spawnCheckMole() {
+  currentMoleHole = checkStep;
+  molePhase = MP_RISING;
+  moleSpawnTime = millis();
+  holeDirty[currentMoleHole] = true;
+}
+
+void handleGamePress(int p, unsigned long now) {
+  bool visible = (molePhase == MP_RISING || molePhase == MP_UP);
+
+  if (visible && p == currentMoleHole) {
+    score++;
+    molePhase = MP_HIT;
+    phaseStart = now;
+    flashHole(p, COL_FLASH_OK, now);
+  } else if (molePhase == MP_HIT && p == currentMoleHole) {
+
+  } else if (endlessMode && molePhase == MP_SINKING && p == currentMoleHole) {
+
+  } else {
+
+    flashHole(p, COL_FLASH_BAD, now);
+    if (endlessMode) {
+
+      lives--;
+      if (lives <= 0) {
+        lives = 0;
+        endlessDying = true;
+        dyingStart = now;
+      }
+    } else {
+      timePenalty += 2000;
+    }
+  }
+}
+
+void handleCheckPress(int p, unsigned long now) {
+  bool visible = (molePhase == MP_RISING || molePhase == MP_UP);
+  if (!visible) return;
+
+  if (p == checkStep) {
+    molePhase = MP_HIT;
+    phaseStart = now;
+    flashHole(p, COL_FLASH_OK, now);
+    drawBottomText("GOOD!", 214, COL_FLASH_OK, "", 0, 0);
+  } else {
+    flashHole(p, COL_FLASH_BAD, now);
+    showCheckPrompt(true);
+  }
+}
+
+void renderGameHole(int i, unsigned long now) {
+  if (!gameStage.canvas || !moleSprite) return;
+
+  const HolePos &hp = gameHoles[i];
+  gameStage.x = hp.x - GAME_PATCH_W / 2;
+  gameStage.y = hp.y - 32;
+
+  Ctx c = { gameStage.canvas, gameStage.x, gameStage.y, gameStage.w, gameStage.h };
+  drawGround(c);
+
+  if (holeFlashUntil[i] != 0 && now < holeFlashUntil[i]) {
+    cEllipse(c, hp.x, hp.y, OPEN_RX + 4, OPEN_RY + 3, holeFlashColor[i]);
+    cEllipse(c, hp.x, hp.y, OPEN_RX, OPEN_RY, COL_HOLE);
+  }
+
+  if (i == currentMoleHole && molePhase != MP_NONE) {
+    switch (molePhase) {
+      case MP_RISING: {
+        float t = (float)(now - moleSpawnTime) / (float)riseDur;
+        drawStageMole(gameStage, hp, easeOutBack(t), 0, false);
+        break;
+      }
+
+      case MP_UP:
+        drawStageMole(gameStage, hp, 1.0f, (int)((now / 150) % 2), false);
+        break;
+
+      case MP_SINKING: {
+        float t = (float)(now - phaseStart) / (float)sinkDur;
+        drawStageMole(gameStage, hp, 1.0f - smooth01(t), 0, false);
+        break;
+      }
+
+      case MP_HIT: {
+        float t = (float)(now - phaseStart) / (float)hitDur;
+        if (t > 1.0f) t = 1.0f;
+
+        float r = (t < 0.25f) ? 0.9f : 0.9f * (1.0f - smooth01((t - 0.25f) / 0.75f));
+        drawStageMole(gameStage, hp, r, 0, true);
+
+        if (t < 0.85f && r > 0.3f) {
+          int headY = hp.y + 18 - (int)(30.0f * r) - 12;
+          for (int k = 0; k < 3; k++) {
+            float a = now * 0.015f + k * 2.094f;
+            int sx = hp.x + (int)(cosf(a) * 16.0f);
+            int sy = headY + (int)(sinf(a) * 4.0f);
+            cRect(c, sx - 2, sy, 5, 1, COL_STAR);
+            cRect(c, sx, sy - 2, 1, 5, COL_STAR);
+          }
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  tft.drawRGBBitmap(gameStage.x, gameStage.y, gameStage.canvas->getBuffer(), gameStage.w, gameStage.h);
+}
+
+void renderGameFrame(unsigned long now) {
+  if (now - lastGameFrame < gameFrameInterval) return;
+  lastGameFrame = now;
+
+  for (int i = 0; i < NUM_HOLES; i++) {
+    bool flashing = (holeFlashUntil[i] != 0);
+    if (flashing && now >= holeFlashUntil[i]) {
+      holeFlashUntil[i] = 0;
+      holeDirty[i] = true;
+      flashing = false;
+    }
+    bool moleHere = (i == currentMoleHole && molePhase != MP_NONE);
+    if (moleHere || flashing || holeDirty[i]) {
+      renderGameHole(i, now);
+      holeDirty[i] = false;
+    }
+  }
+}
+
+void showStartScreen() {
+  currentState = START_SCREEN;
+
+  groundHoles = startAllHoles;
+  groundHoleCount = 5;
+  Ctx full = { &tft, 0, 0, 240, 240 };
+  drawGround(full);
+
+  tft.drawRoundRect(TITLE_BOX_X - 2, TITLE_BOX_Y - 2, TITLE_BOX_W + 4, TITLE_BOX_H + 4, 6, COL_RING_LIGHT);
+  tft.drawRoundRect(TITLE_BOX_X - 3, TITLE_BOX_Y - 3, TITLE_BOX_W + 6, TITLE_BOX_H + 6, 7, COL_RING);
+
+  lastTitleTime = millis();
+  drawAnimatedTitle(millis());
+
+  drawOutlinedText(tft, &ARCADECLASSIC9pt7b, "TRIOE  EDITION",
+                   centeredTextX(&ARCADECLASSIC9pt7b, "TRIOE  EDITION"), 118,
+                   GC9A01A_CYAN, GC9A01A_BLACK);
+
+  drawPromptStrip(true);
+  drawRing(full);
+
+  stageReset(startStage);
+  lastStageTime = millis();
+}
+
+void drawHeadingPlate(const char *heading) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.setFont(&ARCADECLASSIC9pt7b);
+  tft.getTextBounds(heading, 0, 48, &x1, &y1, &w, &h);
+  int pw = w + 24;
+  int px = (240 - pw) / 2;
+  tft.fillRoundRect(px, y1 - 7, pw, h + 14, 7, COL_PANEL);
+  tft.drawRoundRect(px, y1 - 7, pw, h + 14, 7, 0x07EF);
+  printCenteredArcadeText(heading, 48, 0x07EF, GC9A01A_BLACK);
+}
+
+void showModeScreen() {
+  currentState = MODE_SELECT;
+
+  groundHoles = diffAllHoles;
+  groundHoleCount = 2;
+  Ctx full = { &tft, 0, 0, 240, 240 };
+  drawGround(full);
+
+  drawHeadingPlate("SELECT  MODE");
+
+  drawModeButton(0, GC9A01A_CYAN, GC9A01A_CYAN, GC9A01A_BLACK);
+  drawModeButton(1, COL_PINK, COL_PINK, GC9A01A_BLACK);
+
+  drawRing(full);
+
+  stageReset(diffStage);
+  lastStageTime = millis();
+}
+
+void showDifficultyScreen() {
+  currentState = DIFFICULTY_SELECT;
+
+  groundHoles = diffAllHoles;
+  groundHoleCount = 2;
+  Ctx full = { &tft, 0, 0, 240, 240 };
+  drawGround(full);
+
+  drawHeadingPlate("SELECT  DIFFICULTY");
+
+  drawDifficultyButton(0, GC9A01A_GREEN, GC9A01A_GREEN, GC9A01A_BLACK);
+  drawDifficultyButton(1, GC9A01A_YELLOW, GC9A01A_YELLOW, GC9A01A_BLACK);
+  drawDifficultyButton(2, 0xFD20, 0xFD20, GC9A01A_BLACK);
+  drawDifficultyButton(3, GC9A01A_RED, GC9A01A_RED, GC9A01A_BLACK);
+
+  drawRing(full);
+
+  stageReset(diffStage);
+  lastStageTime = millis();
+}
+
+void applyDifficultyLevel(int level) {
+  switch (level) {
+    case 0: moleDuration = 1800; minSpawnDelay = 500; maxSpawnDelay = 2000; break;
+    case 1: moleDuration = 1200; minSpawnDelay = 300; maxSpawnDelay = 1300; break;
+    case 2: moleDuration = 800;  minSpawnDelay = 200; maxSpawnDelay = 800;  break;
+    case 3: moleDuration = 500;  minSpawnDelay = 100; maxSpawnDelay = 400;  break;
+  }
+
+  unsigned long r = moleDuration / 5;
+  if (r < 110) r = 110;
+  if (r > 280) r = 280;
+  riseDur = r;
+
+  unsigned long s = moleDuration / 8;
+  if (s < 100) s = 100;
+  if (s > 200) s = 200;
+  sinkDur = s;
+}
+
+void applyDifficultySettings() {
+  applyDifficultyLevel(selectedDifficulty);
+}
+
+void pickEndlessTier() {
+  applyDifficultyLevel(random(0, 4));
+}
+
+void showCheckPrompt(bool wrong) {
+  if (wrong) {
+    drawBottomText("WRONG! TRY:", 206, COL_FLASH_BAD, buttonShort[checkStep], 224, GC9A01A_YELLOW);
+  } else {
+    drawBottomText("PRESS:", 206, GC9A01A_WHITE, buttonShort[checkStep], 224, GC9A01A_YELLOW);
+  }
+}
+
+void startCheckPhase() {
+  currentState = BUTTON_CHECK;
+  checkStep = 0;
+
+  groundHoles = gameHoles;
+  groundHoleCount = NUM_HOLES;
+  Ctx full = { &tft, 0, 0, 240, 240 };
+  drawGround(full);
+
+  resetGameAnimState();
+  drawTopText("BUTTON CHECK", 44, GC9A01A_WHITE);
+  showCheckPrompt(false);
+  spawnCheckMole();
+}
+
+void startMainGame() {
+  score = 0;
+  gameStartTime = millis();
+  timePenalty = 0;
+  currentState = PLAYING;
+
+  groundHoles = gameHoles;
+  groundHoleCount = NUM_HOLES;
+  Ctx full = { &tft, 0, 0, 240, 240 };
+  drawGround(full);
+
+  resetGameAnimState();
+  shownScore = -1;
+  shownTimeLeft = -1;
+
+  if (endlessMode) {
+    lives = START_LIVES;
+    shownLives = -1;
+    endlessDying = false;
+    pickEndlessTier();
+  }
+
+  updateGameHUD(true);
+
+  moleSpawnTime = millis();
+  nextSpawnDelay = 500;
+}
+
+void updateGameHUD(bool force) {
+  if (endlessMode) {
+    if (force || score != shownScore) {
+      shownScore = score;
+      drawTopText("SCORE:" + String(score), 30, GC9A01A_WHITE);
+    }
+    if (force || lives != shownLives) {
+      shownLives = lives;
+      drawHeartsStrip();
+    }
+    return;
+  }
+
+  long elapsed = (long)(millis() - gameStartTime) + (long)timePenalty;
+  long remaining = (long)gameDuration - elapsed;
+  if (remaining < 0) remaining = 0;
+  int timeLeft = (int)((remaining + 999) / 1000);
+
+  if (force || score != shownScore) {
+    shownScore = score;
+    drawTopText("SCORE:" + String(score), 30, GC9A01A_WHITE);
+  }
+  if (force || timeLeft != shownTimeLeft) {
+    shownTimeLeft = timeLeft;
+    uint16_t col = (timeLeft <= 5) ? COL_FLASH_BAD : GC9A01A_YELLOW;
+    drawBottomText("TIME:" + String(timeLeft) + "S", 224, col, "", 0, 0);
+  }
+}
+
+void drawGameOverPrompt(bool visible) {
+  tft.fillRect(43, 148, 154, 30, COL_PANEL);
+  if (visible) {
+    printCenteredArcadeText("PRESS  ANY  BUTTON", goPromptBaseline, GC9A01A_GREEN, GC9A01A_BLACK);
+  } else {
+    printCenteredArcadeText("PRESS  ANY  BUTTON", goPromptBaseline, COL_GRASS_DARK, GC9A01A_BLACK);
+  }
+}
+
+void showGameOverScreen() {
+  gameOverTime = millis();
+
+  groundHoles = gameHoles;
+  groundHoleCount = 0;
+  Ctx full = { &tft, 0, 0, 240, 240 };
+  drawGround(full);
+
+  tft.fillRoundRect(30, 56, 180, 130, 10, COL_PANEL);
+  tft.drawRoundRect(30, 56, 180, 130, 10, COL_RING_LIGHT);
+  tft.drawRoundRect(32, 58, 176, 126, 8, COL_RING);
+
+  String finalScoreStr = "SCORE " + String(score);
+
+  if (endlessMode) {
+    lastRank = insertScore(score);
+    goPromptBaseline = 170;
+
+    printCenteredLargeArcadeText("GAME OVER", 90, GC9A01A_RED, GC9A01A_BLACK);
+    printCenteredArcadeText(finalScoreStr, 118, GC9A01A_WHITE, GC9A01A_BLACK);
+
+    if (lastRank == 0) {
+      printCenteredArcadeText("NEW BEST!", 144, COL_GOLD_TXT, GC9A01A_BLACK);
+    } else if (lastRank > 0) {
+      printCenteredArcadeText("RANK #" + String(lastRank + 1), 144, GC9A01A_CYAN, GC9A01A_BLACK);
+    } else {
+      printCenteredArcadeText("NO RANK", 144, RGB565(150, 150, 150), GC9A01A_BLACK);
+    }
+  } else {
+    goPromptBaseline = 168;
+
+    printCenteredLargeArcadeText("GAME OVER", 98, GC9A01A_RED, GC9A01A_BLACK);
+    printCenteredArcadeText(finalScoreStr, 134, GC9A01A_WHITE, GC9A01A_BLACK);
+  }
+
+  printCenteredArcadeText("PRESS  ANY  BUTTON", goPromptBaseline, GC9A01A_GREEN, GC9A01A_BLACK);
+
+  drawRing(full);
+}
